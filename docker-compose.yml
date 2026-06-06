@@ -1,0 +1,164 @@
+services:
+  trino:
+    hostname: trino
+    container_name: trino
+    image: trinodb/trino:443
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./docker/trinodb/conf:/etc/trino:ro
+    environment:
+      AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID
+      AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY
+  
+  mage:
+    hostname: mage
+    container_name: mage
+    image: mageai/mageai:latest
+    ports: 
+      - 127.0.0.1:6789:6789
+      MYSQL_ROOT_PASSWORD: $MYSQL_ROOT_PASSWORD
+      MYSQL_USER: $MYSQL_USER
+      MYSQL_PASSWORD: $MYSQL_PASSWORD
+      MYSQL_DATABASE: metastore_db
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  hive-metastore:
+    build: docker/hive-metastore
+    hostname: hive-metastore
+    container_name: hive-metastore
+    image: hive-metastore:3.1.3
+    volumes:
+      - ./docker/hive-metastore/conf/metastore-site.xml:/opt/apache-hive-metastore-3.1.3-bin/conf/metastore-site.xml:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      JAVA_HOME: /opt/java/openjdk
+      METASTORE_DB_HOSTNAME: mariadb
+      METASTORE_TYPE: mysql
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/9083'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    depends_on:
+      mariadb:
+        condition: service_healthy
+  minio:
+    hostname: minio
+    container_name: minio
+    image: minio/minio:RELEASE.2023-08-23T10-07-06Z
+    ports:
+      - 127.0.0.1:9000:9000
+      - 127.0.0.1:9101:9001
+    volumes:
+      - ./docker/minio/scripts/init_lakehouse.sh:/opt/bin/init_lakehouse.sh
+      - minio-data:/data
+    environment:
+      MINIO_ROOT_USER: $MINIO_USER
+      MINIO_ROOT_PASSWORD: $MINIO_USER_PASSWORD
+      MINIO_DOMAIN: minio #Required by AWS S3 SDK
+      AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID #Setting MinIO access key
+      AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY #Setting MinIO access secret
+      MINIO_API_SELECT_PARQUET: "on"
+    command: server --console-address ":9001" /data
+    networks:
+      default:
+        aliases:
+          - lakehouse.minio #Nomenclature required by Spark writing into MinIO (bucketName.hostName)
+
+  spark:
+    hostname: spark
+    container_name: spark
+    build:
+      context: .
+      dockerfile: docker/spark-iceberg/Dockerfile
+    image: netprix/spark-iceberg:local
+    ports:
+      - 127.0.0.1:7077:8080 # Web UI Spark master
+      - 127.0.0.1:8000:8888 # Web UI Jupyter notebook
+      - 127.0.0.1:10000:10000
+      - 127.0.0.1:10001:10001
+    volumes:
+      - ./docker/spark-iceberg/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro #rewriting spark defaults
+      - spark-warehouse-data:/home/iceberg/warehouse
+      - ./notebooks:/home/iceberg/notebooks
+      - $WORKIT_DATASET:/home/iceberg/datasets
+    environment:
+      AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID #Used by Iceberg io-impl
+      AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY #Used by Iceberg io-impl
+      AWS_REGION: $AWS_REGION
+
+  workit-ingestor:
+    hostname: workit-ingestor
+    container_name: workit-ingestor
+    image: netprix/spark-iceberg:local
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      hive-metastore:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    entrypoint: ["python", "-B", "/opt/workit/workit_ingestor_watch.py"]
+    volumes:
+      - ./docker/spark-iceberg/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./scripts:/opt/workit:ro
+      - spark-warehouse-data:/home/iceberg/warehouse
+      - $WORKIT_DATASET:/home/iceberg/datasets
+      - workit-ingestor-state:/home/iceberg/state
+    environment:
+      AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID
+      AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY
+      AWS_REGION: $AWS_REGION
+      WORKIT_DATASET: /home/iceberg/datasets
+      WORKIT_INGESTOR_STATE_FILE: /home/iceberg/state/workit_ingestor_state.json
+      WORKIT_INGESTOR_POLL_INTERVAL_SECONDS: ${WORKIT_INGESTOR_POLL_INTERVAL_SECONDS:-300}
+
+  workit-bootstrap:
+    hostname: workit-bootstrap
+    container_name: workit-bootstrap
+    image: netprix/spark-iceberg:local
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      hive-metastore:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    entrypoint: ["python", "-B", "/opt/workit/rebuild_workit_data.py"]
+    restart: "no"
+    volumes:
+      - ./docker/spark-iceberg/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./scripts:/opt/workit:ro
+      - spark-warehouse-data:/home/iceberg/warehouse
+      - $WORKIT_DATASET:/home/iceberg/datasets
+    environment:
+      AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID
+      AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY
+      AWS_REGION: $AWS_REGION
+      WORKIT_DATASET: /home/iceberg/datasets
+
+volumes:
+  minio-data:
+    driver: local
+  
+  mariadb-data:
+    driver: local
+  
+  spark-warehouse-data:
+    driver: local
+
+  workit-ingestor-state:
+    driver: local
+
+  spark-notebooks-data:
+    driver: local
